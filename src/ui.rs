@@ -1,5 +1,6 @@
 use crate::deleter;
 use crate::export;
+use crate::i18n::{DeleteError, Info, Lang, LangPref, Status};
 use crate::model::{DeleteJob, DuplicateGroup, ScanMessage};
 use crate::scanner;
 use crate::settings::Settings;
@@ -20,12 +21,12 @@ pub fn human_size(b: u64) -> String {
     if i == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[i]) }
 }
 
-pub fn fmt_time(t: Option<SystemTime>) -> String {
+pub fn fmt_time(t: Option<SystemTime>, lang: Lang) -> String {
     match t {
         Some(t) => chrono::DateTime::<chrono::Local>::from(t)
             .format("%Y-%m-%d %H:%M")
             .to_string(),
-        None => "okänt datum".into(),
+        None => lang.pick("okänt datum", "unknown date").into(),
     }
 }
 
@@ -42,12 +43,12 @@ enum SortKey {
 impl SortKey {
     const ALL: [SortKey; 4] = [SortKey::Reclaimable, SortKey::FileSize, SortKey::Copies, SortKey::Path];
 
-    fn label(self) -> &'static str {
+    fn label(self, l: Lang) -> &'static str {
         match self {
-            SortKey::Reclaimable => "Mest att frigöra",
-            SortKey::FileSize => "Filstorlek",
-            SortKey::Copies => "Antal kopior",
-            SortKey::Path => "Sökväg (A–Ö)",
+            SortKey::Reclaimable => l.pick("Mest att frigöra", "Most to free up"),
+            SortKey::FileSize => l.pick("Filstorlek", "File size"),
+            SortKey::Copies => l.pick("Antal kopior", "Number of copies"),
+            SortKey::Path => l.pick("Sökväg (A–Ö)", "Path (A–Z)"),
         }
     }
     fn id(self) -> &'static str {
@@ -102,10 +103,12 @@ pub struct DupApp {
     verify: bool,
     include_cloud: bool,
     sort: SortKey,
+    lang_pref: LangPref,
+    auto_lang: Lang,
     filter_ext: String,
-    failures: Vec<(PathBuf, String)>,
-    status: String,
-    info: String,
+    failures: Vec<(PathBuf, DeleteError)>,
+    status: Status,
+    info: Option<Info>,
     groups: Vec<DuplicateGroup>,
     searched: bool,
 }
@@ -122,13 +125,19 @@ impl DupApp {
             verify: s.verify,
             include_cloud: s.include_cloud,
             sort: SortKey::from_id(&s.sort),
+            lang_pref: LangPref::from_id(&s.lang),
+            auto_lang: Lang::detect(),
             filter_ext: String::new(),
             failures: Vec::new(),
-            status: String::new(),
-            info: String::new(),
+            status: Status::Idle,
+            info: None,
             groups: Vec::new(),
             searched: false,
         }
+    }
+
+    fn lang(&self) -> Lang {
+        self.lang_pref.resolve(self.auto_lang)
     }
 
     fn save_settings(&self) {
@@ -137,6 +146,7 @@ impl DupApp {
             verify: self.verify,
             include_cloud: self.include_cloud,
             sort: self.sort.id().to_string(),
+            lang: self.lang_pref.id().to_string(),
         }
         .save();
     }
@@ -172,8 +182,8 @@ impl DupApp {
         self.rx = Some(rx);
         self.deleting = true;
         self.failures.clear();
-        self.info.clear();
-        self.status = "Startar borttagning…".into();
+        self.info = None;
+        self.status = Status::StartingDelete;
         std::thread::spawn(move || {
             let rep = deleter::run(jobs, verify, &tx);
             let _ = tx.send(ScanMessage::DeleteDone(rep));
@@ -188,9 +198,9 @@ impl DupApp {
         self.scanning = true;
         self.searched = false;
         self.groups.clear();
-        self.info.clear();
+        self.info = None;
         self.failures.clear();
-        self.status = "Startar…".into();
+        self.status = Status::Starting;
         let include_cloud = self.include_cloud;
         std::thread::spawn(move || {
             let (groups, skipped) = scanner::scan(&root, include_cloud, &tx);
@@ -208,12 +218,9 @@ impl DupApp {
                     self.groups = g;
                     self.scanning = false;
                     self.searched = true;
-                    self.status = "Klart".into();
+                    self.status = Status::Done;
                     if skipped > 0 {
-                        self.info = format!(
-                            "{skipped} OneDrive-filer som bara finns i molnet hoppades över \
-                             (annars hade de laddats ner). Du kan inkludera dem i en ny sökning."
-                        );
+                        self.info = Some(Info::CloudSkipped(skipped));
                     }
                 }
                 ScanMessage::DeleteDone(rep) => {
@@ -223,17 +230,12 @@ impl DupApp {
                     }
                     self.groups.retain(|g| g.files.len() > 1);
                     self.deleting = false;
-                    self.status = "Klart".into();
-                    self.info = format!(
-                        "{} filer flyttades till papperskorgen ({} frigjort).{}",
-                        rep.deleted.len(),
-                        human_size(rep.freed),
-                        if rep.failed.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" {} filer kunde inte tas bort, se nedan.", rep.failed.len())
-                        }
-                    );
+                    self.status = Status::Done;
+                    self.info = Some(Info::Deleted {
+                        deleted: rep.deleted.len(),
+                        freed: rep.freed,
+                        failed: rep.failed.len(),
+                    });
                     self.failures = rep.failed;
                 }
             }
@@ -248,55 +250,85 @@ impl eframe::App for DupApp {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         let exts = parse_exts(&self.filter_ext);
+        let lang = self.lang();
+        let t = |sv: &'static str, en: &'static str| lang.pick(sv, en);
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(!self.busy(), egui::Button::new("Välj katalog…")).clicked() {
+                if ui
+                    .add_enabled(!self.busy(), egui::Button::new(t("Välj katalog…", "Choose folder…")))
+                    .clicked()
+                {
                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
                         self.root = Some(p);
                     }
                 }
                 let can = self.root.is_some() && !self.busy();
-                if ui.add_enabled(can, egui::Button::new("Starta sökning")).clicked() {
+                if ui
+                    .add_enabled(can, egui::Button::new(t("Starta sökning", "Start search")))
+                    .clicked()
+                {
                     self.start();
                 }
                 if self.busy() {
                     ui.spinner();
                 }
-                ui.label(&self.status);
+                ui.label(lang.status(&self.status));
+
+                ui.separator();
+                ui.label(t("Språk:", "Language:"));
+                let mut lang_changed = false;
+                egui::ComboBox::from_id_salt("lang")
+                    .selected_text(self.lang_pref.label(lang))
+                    .show_ui(ui, |ui| {
+                        for p in LangPref::ALL {
+                            if ui.selectable_value(&mut self.lang_pref, p, p.label(lang)).changed() {
+                                lang_changed = true;
+                            }
+                        }
+                    });
+                if lang_changed {
+                    self.save_settings();
+                }
             });
             ui.label(match &self.root {
-                Some(p) => format!("Katalog: {}", p.display()),
-                None => "Ingen katalog vald".into(),
+                Some(p) => format!("{} {}", t("Katalog:", "Folder:"), p.display()),
+                None => t("Ingen katalog vald", "No folder selected").into(),
             });
             #[cfg(windows)]
             ui.checkbox(
                 &mut self.include_cloud,
-                "Inkludera OneDrive-filer som bara finns i molnet (de laddas ner vid sökning)",
+                t(
+                    "Inkludera OneDrive-filer som bara finns i molnet (de laddas ner vid sökning)",
+                    "Include OneDrive files that only exist in the cloud (they are downloaded during the search)",
+                ),
             );
             ui.add_space(4.0);
-            ui.label(
+            ui.label(t(
                 "Filerna i varje grupp har exakt samma innehåll, men kan ha olika namn \
                  och ligga i olika mappar. Bocka ur \"Behåll\" för filer du vill ta bort; \
                  minst en fil per grupp behålls alltid.",
-            );
+                "The files in each group have exactly the same content, but may have different \
+                 names and be located in different folders. Untick \"Keep\" for files you want \
+                 to remove; at least one file per group is always kept.",
+            ));
 
             if !self.groups.is_empty() && !self.busy() {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Filtyp:");
+                    ui.label(t("Filtyp:", "File type:"));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.filter_ext)
-                            .hint_text("t.ex. jpg, png, pdf")
+                            .hint_text(t("t.ex. jpg, png, pdf", "e.g. jpg, png, pdf"))
                             .desired_width(150.0),
                     );
                     let mut resort = false;
-                    egui::ComboBox::from_label("Sortera")
-                        .selected_text(self.sort.label())
+                    egui::ComboBox::from_label(t("Sortera", "Sort by"))
+                        .selected_text(self.sort.label(lang))
                         .show_ui(ui, |ui| {
                             for k in SortKey::ALL {
-                                if ui.selectable_value(&mut self.sort, k, k.label()).changed() {
+                                if ui.selectable_value(&mut self.sort, k, k.label(lang)).changed() {
                                     resort = true;
                                 }
                             }
@@ -305,37 +337,40 @@ impl eframe::App for DupApp {
                         sort_groups(&mut self.groups, self.sort);
                         self.save_settings();
                     }
-                    if ui.button("Exportera CSV…").clicked() {
+                    if ui.button(t("Exportera CSV…", "Export CSV…")).clicked() {
                         if let Some(path) = rfd::FileDialog::new()
-                            .set_file_name("dubbletter.csv")
+                            .set_file_name(t("dubbletter.csv", "duplicates.csv"))
                             .add_filter("CSV", &["csv"])
                             .save_file()
                         {
                             let vis: Vec<&DuplicateGroup> =
                                 self.groups.iter().filter(|g| matches(g, &exts)).collect();
-                            self.info = match export::write_csv(&path, &vis) {
-                                Ok(()) => format!("Exporterade {} grupper till {}", vis.len(), path.display()),
-                                Err(e) => format!("Kunde inte spara CSV: {e}"),
-                            };
+                            self.info = Some(match export::write_csv(&path, &vis, lang) {
+                                Ok(()) => Info::Exported {
+                                    groups: vis.len(),
+                                    path: path.display().to_string(),
+                                },
+                                Err(e) => Info::ExportFailed(e.to_string()),
+                            });
                         }
                     }
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong("Alla synliga grupper:");
-                    if ui.button("Behåll nyaste").clicked() {
+                    ui.strong(t("Alla synliga grupper:", "All visible groups:"));
+                    if ui.button(t("Behåll nyaste", "Keep newest")).clicked() {
                         self.groups.iter_mut().filter(|g| matches(g, &exts)).for_each(|g| g.keep_newest());
-                        self.info = "Nyaste filen behålls i varje synlig grupp.".into();
+                        self.info = Some(Info::KeepNewest);
                     }
-                    if ui.button("Behåll äldsta").clicked() {
+                    if ui.button(t("Behåll äldsta", "Keep oldest")).clicked() {
                         self.groups.iter_mut().filter(|g| matches(g, &exts)).for_each(|g| g.keep_oldest());
-                        self.info = "Äldsta filen behålls i varje synlig grupp.".into();
+                        self.info = Some(Info::KeepOldest);
                     }
-                    if ui.button("Behåll kortast sökväg").clicked() {
+                    if ui.button(t("Behåll kortast sökväg", "Keep shortest path")).clicked() {
                         self.groups.iter_mut().filter(|g| matches(g, &exts)).for_each(|g| g.keep_shortest_path());
-                        self.info = "Filen med kortast sökväg behålls i varje synlig grupp.".into();
+                        self.info = Some(Info::KeepShortest);
                     }
-                    if ui.button("Behåll en i vald mapp…").clicked() {
+                    if ui.button(t("Behåll en i vald mapp…", "Keep one in chosen folder…")).clicked() {
                         let mut dlg = rfd::FileDialog::new();
                         if let Some(r) = &self.root {
                             dlg = dlg.set_directory(r);
@@ -349,28 +384,24 @@ impl eframe::App for DupApp {
                                 .map(|g| g.keep_in_folder(&dir))
                                 .filter(|ok| *ok)
                                 .count();
-                            self.info = format!(
-                                "{n} av {total} synliga grupper har en fil i den mappen. \
-                                 Övriga grupper är orörda."
-                            );
+                            self.info = Some(Info::KeepFolder { n, total });
                         }
                     }
-                    if ui.button("Behåll alla").clicked() {
+                    if ui.button(t("Behåll alla", "Keep all")).clicked() {
                         self.groups.iter_mut().filter(|g| matches(g, &exts)).for_each(|g| g.keep_all());
-                        self.info = "Inget är markerat för borttagning i de synliga grupperna.".into();
+                        self.info = Some(Info::KeepAll);
                     }
                 });
             }
-            if !self.info.is_empty() {
-                ui.weak(&self.info);
+            if let Some(info) = &self.info {
+                ui.weak(lang.info(info));
             }
             ui.add_space(6.0);
         });
 
         egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
-            let vis = self.groups.iter().filter(|g| matches(g, &exts));
             let (mut n, mut marked, mut bytes, mut rec) = (0usize, 0usize, 0u64, 0u64);
-            for g in vis {
+            for g in self.groups.iter().filter(|g| matches(g, &exts)) {
                 n += 1;
                 marked += g.marked_count();
                 bytes += g.marked_bytes();
@@ -379,16 +410,30 @@ impl eframe::App for DupApp {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let hidden = self.groups.len() - n;
-                ui.label(format!(
-                    "{} grupper{}. {} filer markerade för borttagning, {} frigörs (max möjligt: {}).",
-                    n,
-                    if hidden > 0 { format!(" (+{hidden} dolda av filtret)") } else { String::new() },
-                    marked,
-                    human_size(bytes),
-                    human_size(rec)
-                ));
+                let hidden_txt = if hidden > 0 {
+                    match lang {
+                        Lang::Sv => format!(" (+{hidden} dolda av filtret)"),
+                        Lang::En => format!(" (+{hidden} hidden by the filter)"),
+                    }
+                } else {
+                    String::new()
+                };
+                let (b, r) = (human_size(bytes), human_size(rec));
+                ui.label(match lang {
+                    Lang::Sv => format!(
+                        "{}{}. {} markerade för borttagning, {} frigörs (max möjligt: {}).",
+                        lang.groups(n), hidden_txt, lang.files(marked), b, r
+                    ),
+                    Lang::En => format!(
+                        "{}{}. {} marked for removal, {} freed (maximum possible: {}).",
+                        lang.groups(n), hidden_txt, lang.files(marked), b, r
+                    ),
+                });
                 let can = marked > 0 && !self.busy();
-                if ui.add_enabled(can, egui::Button::new("Ta bort markerade")).clicked() {
+                if ui
+                    .add_enabled(can, egui::Button::new(t("Ta bort markerade", "Remove marked")))
+                    .clicked()
+                {
                     self.confirm = true;
                 }
             });
@@ -396,36 +441,46 @@ impl eframe::App for DupApp {
         });
 
         if self.confirm {
-            let vis = self.groups.iter().filter(|g| matches(g, &exts));
             let (mut marked, mut bytes) = (0usize, 0u64);
-            for g in vis {
+            for g in self.groups.iter().filter(|g| matches(g, &exts)) {
                 marked += g.marked_count();
                 bytes += g.marked_bytes();
             }
             let mut go = false;
             let mut cancel = false;
-            egui::Window::new("Bekräfta borttagning")
+            egui::Window::new(t("Bekräfta borttagning", "Confirm removal"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(format!(
-                        "{} filer ({}) flyttas till papperskorgen. \
-                         I varje grupp behålls de filer du lämnat ibockade.",
-                        marked,
-                        human_size(bytes)
-                    ));
+                    ui.label(match lang {
+                        Lang::Sv => format!(
+                            "{} ({}) flyttas till {}. I varje grupp behålls de filer du lämnat ibockade.",
+                            lang.files(marked), human_size(bytes), lang.bin()
+                        ),
+                        Lang::En => format!(
+                            "{} ({}) will be moved to {}. In each group, the files you left ticked are kept.",
+                            lang.files(marked), human_size(bytes), lang.bin()
+                        ),
+                    });
                     ui.add_space(6.0);
                     ui.checkbox(
                         &mut self.verify,
-                        "Jämför innehållet byte för byte med den behållna filen före borttagning (säkrast, men långsammare)",
+                        t(
+                            "Jämför innehållet byte för byte med den behållna filen före borttagning (säkrast, men långsammare)",
+                            "Compare the content byte by byte with the kept file before removal (safest, but slower)",
+                        ),
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Avbryt").clicked() {
+                        if ui.button(t("Avbryt", "Cancel")).clicked() {
                             cancel = true;
                         }
-                        if ui.button("Flytta till papperskorgen").clicked() {
+                        let go_label = match lang {
+                            Lang::Sv => format!("Flytta till {}", lang.bin()),
+                            Lang::En => format!("Move to {}", lang.bin()),
+                        };
+                        if ui.button(go_label).clicked() {
                             go = true;
                         }
                     });
@@ -441,37 +496,48 @@ impl eframe::App for DupApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             if !self.failures.is_empty() {
-                egui::CollapsingHeader::new(
-                    RichText::new(format!("{} filer kunde inte tas bort", self.failures.len()))
-                        .color(Color32::from_rgb(200, 70, 70)),
-                )
-                .show(ui, |ui| {
-                    for (p, e) in &self.failures {
-                        ui.monospace(p.display().to_string());
-                        ui.weak(e);
-                    }
-                });
+                let head = format!(
+                    "{} {}",
+                    lang.files(self.failures.len()),
+                    t("kunde inte tas bort", "could not be removed")
+                );
+                egui::CollapsingHeader::new(RichText::new(head).color(Color32::from_rgb(200, 70, 70)))
+                    .show(ui, |ui| {
+                        for (p, e) in &self.failures {
+                            ui.monospace(p.display().to_string());
+                            ui.weak(lang.delete_error(e));
+                        }
+                    });
             }
             if self.searched && self.groups.is_empty() {
-                ui.label("Inga dubbletter hittades.");
+                ui.label(t("Inga dubbletter hittades.", "No duplicates found."));
             } else if !self.groups.is_empty() && !self.groups.iter().any(|g| matches(g, &exts)) {
-                ui.label("Inga grupper matchar filtret.");
+                ui.label(t("Inga grupper matchar filtret.", "No groups match the filter."));
             }
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
                 for g in self.groups.iter_mut().filter(|g| matches(g, &exts)) {
-                    let mut title = format!(
-                        "{} kopior × {}  (kan frigöra {})",
-                        g.files.len(), human_size(g.size), human_size(g.reclaimable())
-                    );
+                    let mut title = match lang {
+                        Lang::Sv => format!(
+                            "{} kopior × {}  (kan frigöra {})",
+                            g.files.len(), human_size(g.size), human_size(g.reclaimable())
+                        ),
+                        Lang::En => format!(
+                            "{} copies × {}  (can free {})",
+                            g.files.len(), human_size(g.size), human_size(g.reclaimable())
+                        ),
+                    };
                     if g.marked_count() > 0 {
-                        title.push_str(&format!("  –  {} markerade", g.marked_count()));
+                        title.push_str(&match lang {
+                            Lang::Sv => format!("  –  {} markerade", g.marked_count()),
+                            Lang::En => format!("  –  {} marked", g.marked_count()),
+                        });
                     }
                     egui::CollapsingHeader::new(title).id_salt(g.hash.clone()).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            if ui.small_button("Nyaste").clicked() { g.keep_newest(); }
-                            if ui.small_button("Äldsta").clicked() { g.keep_oldest(); }
-                            if ui.small_button("Kortast sökväg").clicked() { g.keep_shortest_path(); }
-                            if ui.small_button("Behåll alla").clicked() { g.keep_all(); }
+                            if ui.small_button(t("Nyaste", "Newest")).clicked() { g.keep_newest(); }
+                            if ui.small_button(t("Äldsta", "Oldest")).clicked() { g.keep_oldest(); }
+                            if ui.small_button(t("Kortast sökväg", "Shortest path")).clicked() { g.keep_shortest_path(); }
+                            if ui.small_button(t("Behåll alla", "Keep all")).clicked() { g.keep_all(); }
                         });
                         let kept = g.kept_count();
                         for (j, f) in g.files.iter().enumerate() {
@@ -479,10 +545,11 @@ impl eframe::App for DupApp {
                             // Sista kvarvarande fil kan inte bockas ur.
                             let locked = is_kept && kept == 1;
                             ui.horizontal_wrapped(|ui| {
-                                let cb = egui::Checkbox::new(&mut g.keep[j], "Behåll");
-                                ui.add_enabled(!locked, cb).on_disabled_hover_text(
+                                let cb = egui::Checkbox::new(&mut g.keep[j], t("Behåll", "Keep"));
+                                ui.add_enabled(!locked, cb).on_disabled_hover_text(t(
                                     "Minst en fil i gruppen måste behållas",
-                                );
+                                    "At least one file in the group must be kept",
+                                ));
                                 let path = f.path.display().to_string();
                                 if is_kept {
                                     ui.monospace(path);
@@ -494,7 +561,7 @@ impl eframe::App for DupApp {
                                             .color(Color32::from_rgb(200, 70, 70)),
                                     );
                                 }
-                                ui.weak(fmt_time(f.modified));
+                                ui.weak(fmt_time(f.modified, lang));
                             });
                         }
                     });

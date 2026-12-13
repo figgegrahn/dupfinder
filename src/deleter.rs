@@ -1,4 +1,5 @@
 use crate::hasher::files_identical;
+use crate::i18n::{DeleteError, Status};
 use crate::model::{DeleteJob, DeleteReport, ScanMessage};
 use std::path::Path;
 use std::sync::mpsc::Sender;
@@ -11,7 +12,7 @@ pub fn run(jobs: Vec<DeleteJob>, verify: bool, tx: &Sender<ScanMessage>) -> Dele
     for job in jobs {
         for v in &job.victims {
             n += 1;
-            let _ = tx.send(ScanMessage::Progress(format!("Flyttar till papperskorgen {n}/{total}…")));
+            let _ = tx.send(ScanMessage::Progress(Status::Trashing(n, total)));
             match check_and_trash(&job.keeper, v, verify) {
                 Ok(()) => {
                     rep.deleted.push(v.clone());
@@ -24,22 +25,22 @@ pub fn run(jobs: Vec<DeleteJob>, verify: bool, tx: &Sender<ScanMessage>) -> Dele
     rep
 }
 
-fn check_and_trash(keeper: &Path, victim: &Path, verify: bool) -> Result<(), String> {
+fn check_and_trash(keeper: &Path, victim: &Path, verify: bool) -> Result<(), DeleteError> {
     if !keeper.is_file() {
-        return Err("den behållna filen saknas, så ingenting togs bort".into());
+        return Err(DeleteError::KeeperMissing);
     }
     if !victim.is_file() {
-        return Err("filen finns inte längre".into());
+        return Err(DeleteError::VictimMissing);
     }
     if same_file::is_same_file(keeper, victim).unwrap_or(false) {
-        return Err("är samma fil som den behållna".into());
+        return Err(DeleteError::SameFile);
     }
     if verify {
         match files_identical(keeper, victim) {
             Ok(true) => {}
-            Ok(false) => return Err("innehållet skiljer sig från den behållna filen".into()),
-            Err(e) => return Err(format!("kunde inte jämföras: {e}")),
+            Ok(false) => return Err(DeleteError::ContentDiffers),
+            Err(e) => return Err(DeleteError::CompareFailed(e.to_string())),
         }
     }
-    trash::delete(victim).map_err(|e| e.to_string())
+    trash::delete(victim).map_err(|e| DeleteError::Trash(e.to_string()))
 }

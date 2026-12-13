@@ -1,3 +1,4 @@
+use crate::i18n::{DeleteError, Status};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -110,12 +111,12 @@ pub struct DeleteJob {
 #[derive(Default)]
 pub struct DeleteReport {
     pub deleted: Vec<PathBuf>,
-    pub failed: Vec<(PathBuf, String)>,
+    pub failed: Vec<(PathBuf, DeleteError)>,
     pub freed: u64,
 }
 
 pub enum ScanMessage {
-    Progress(String),
+    Progress(Status),
     /// (grupper, antal hoppade över OneDrive-platshållare)
     Done(Vec<DuplicateGroup>, usize),
     DeleteDone(DeleteReport),

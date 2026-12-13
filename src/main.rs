@@ -3,6 +3,7 @@
 mod deleter;
 mod export;
 mod hasher;
+mod i18n;
 mod model;
 mod scanner;
 mod settings;
@@ -14,18 +15,34 @@ use std::sync::mpsc::channel;
 fn main() -> eframe::Result<()> {
     // Steg 1: kommandoradsläge, t.ex. `dupfinder ~/OneDrive`
     if let Some(dir) = std::env::args().nth(1) {
+        let settings = settings::Settings::load();
+        let lang = i18n::LangPref::from_id(&settings.lang).resolve(i18n::Lang::detect());
         let (tx, _rx) = channel();
         let (groups, skipped) = scanner::scan(Path::new(&dir), false, &tx);
         if skipped > 0 {
-            println!("{skipped} molnplatshållare hoppades över");
+            println!(
+                "{}",
+                match lang {
+                    i18n::Lang::Sv => format!("{skipped} molnplatshållare hoppades över"),
+                    i18n::Lang::En => format!("{skipped} cloud placeholders were skipped"),
+                }
+            );
         }
         for g in &groups {
-            println!("\n{} kopior, {} vardera ({})", g.files.len(), ui::human_size(g.size), &g.hash[..12]);
+            let size = ui::human_size(g.size);
+            let (n, h) = (g.files.len(), &g.hash[..12]);
+            println!(
+                "\n{}",
+                match lang {
+                    i18n::Lang::Sv => format!("{n} kopior, {size} vardera ({h})"),
+                    i18n::Lang::En => format!("{n} copies, {size} each ({h})"),
+                }
+            );
             for f in &g.files {
                 println!("  {}", f.path.display());
             }
         }
-        println!("\n{} grupper", groups.len());
+        println!("\n{}", lang.groups(groups.len()));
         return Ok(());
     }
 
@@ -37,6 +54,10 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Dubblettsökare",
         options,
-        Box::new(|_cc| Ok(Box::new(ui::DupApp::new()))),
+        Box::new(|cc| {
+            // Följ systemets ljusa/mörka tema, även om det ändras medan programmet körs.
+            cc.egui_ctx.set_theme(eframe::egui::ThemePreference::System);
+            Ok(Box::new(ui::DupApp::new()))
+        }),
     )
 }

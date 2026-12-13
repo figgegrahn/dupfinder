@@ -1,4 +1,5 @@
 use crate::hasher::{full_hash, partial_hash};
+use crate::i18n::Status;
 use crate::model::{DuplicateGroup, FileEntry, ScanMessage};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -8,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use walkdir::WalkDir;
 
-fn say(tx: &Sender<ScanMessage>, s: String) {
+fn say(tx: &Sender<ScanMessage>, s: Status) {
     let _ = tx.send(ScanMessage::Progress(s));
 }
 
@@ -78,7 +79,7 @@ pub fn scan(
         });
         count += 1;
         if count % 500 == 0 {
-            say(tx, format!("Läser kataloger… {count} filer"));
+            say(tx, Status::ReadingDirs(count));
         }
     }
 
@@ -96,7 +97,7 @@ pub fn scan(
             let h = partial_hash(&f.path).ok()?;
             let d = done.fetch_add(1, Ordering::Relaxed) + 1;
             if d % 200 == 0 {
-                say(tx, format!("Snabbkontroll {d}/{total}"));
+                say(tx, Status::QuickCheck(d, total));
             }
             Some((h, f))
         })
@@ -121,7 +122,7 @@ pub fn scan(
             let h = full_hash(&f.path).ok()?;
             let d = done.fetch_add(1, Ordering::Relaxed) + 1;
             if d % 20 == 0 || d == total {
-                say(tx, format!("Fullständig kontroll {d}/{total}"));
+                say(tx, Status::FullCheck(d, total));
             }
             Some((h, f))
         })

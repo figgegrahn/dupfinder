@@ -7,11 +7,13 @@ pub struct Settings {
     pub verify: bool,
     pub include_cloud: bool,
     pub sort: String,
+    /// "auto", "sv" eller "en"
+    pub lang: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { last_root: None, verify: true, include_cloud: false, sort: String::new() }
+        Self { last_root: None, verify: true, include_cloud: false, sort: String::new(), lang: String::new() }
     }
 }
 
@@ -31,6 +33,7 @@ impl Settings {
                 "verify" => s.verify = v == "true",
                 "include_cloud" => s.include_cloud = v == "true",
                 "sort" => s.sort = v.to_string(),
+                "lang" => s.lang = v.to_string(),
                 _ => {}
             }
         }
@@ -43,11 +46,12 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         let text = format!(
-            "last_root={}\nverify={}\ninclude_cloud={}\nsort={}\n",
+            "last_root={}\nverify={}\ninclude_cloud={}\nsort={}\nlang={}\n",
             self.last_root.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             self.verify,
             self.include_cloud,
-            self.sort
+            self.sort,
+            self.lang
         );
         let _ = std::fs::write(p, text);
     }
